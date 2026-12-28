@@ -291,14 +291,7 @@ def main():
 
 if __name__ == "__main__":
     try:
-        print("Testing Telegram connection...")
-
-        send_alert(
-            "TEST SUCCESSFUL! Your BTC EMA Bot is connected to Telegram."
-        )
-
-        print("Telegram test completed.")
-
+        main()
     except Exception as error:
-        print(f"TELEGRAM TEST FAILED: {error}")
+        print(f"BOT ERROR: {error}")
         raise
