@@ -4,32 +4,41 @@ import base64
 import requests
 from datetime import datetime, timezone
 
-# =====================================
+# ==========================================
 # CONFIGURATION
-# =====================================
+# ==========================================
 
 DELTA_URL = "https://api.india.delta.exchange"
 SYMBOL = "BTCUSD"
-RESOLUTION = "15m"
+
+TIMEFRAME = "15m"
 INTERVAL = 900
+
+FAST_EMA = 20
+SLOW_EMA = 200
+
+CANDLE_LIMIT = 400
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
 REPOSITORY = os.environ["GITHUB_REPOSITORY"]
 
-API = "https://api.github.com"
+GITHUB_API = "https://api.github.com"
 STATE_FILE = "last_alert.json"
 
-# =====================================
-# TELEGRAM NOTIFICATION
-# =====================================
+session = requests.Session()
+
+
+# ==========================================
+# TELEGRAM ALERT
+# ==========================================
 
 def send_alert(message):
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
-    response = requests.post(
+    response = session.post(
         url,
         json={
             "chat_id": CHAT_ID,
@@ -43,30 +52,37 @@ def send_alert(message):
     result = response.json()
 
     if not result.get("ok"):
-        raise RuntimeError(f"Telegram error: {result}")
+        raise RuntimeError(
+            f"Telegram rejected message: {result}"
+        )
 
     print("Telegram notification sent successfully!")
 
 
-# =====================================
-# GET BTC CANDLES
-# =====================================
+# ==========================================
+# FETCH BTC CANDLES
+# ==========================================
 
 def get_candles():
 
     now = int(time.time())
-    end = (now // INTERVAL) * INTERVAL
-    start = end - (400 * INTERVAL)
 
-    response = requests.get(
-        f"{DELTA_URL}/v2/history/candles",
+    # Exclude the currently forming candle
+    end = (now // INTERVAL) * INTERVAL
+
+    start = end - (CANDLE_LIMIT * INTERVAL)
+
+    url = f"{DELTA_URL}/v2/history/candles"
+
+    response = session.get(
+        url,
         params={
             "symbol": SYMBOL,
-            "resolution": RESOLUTION,
+            "resolution": TIMEFRAME,
             "start": start,
             "end": end
         },
-        timeout=20
+        timeout=30
     )
 
     response.raise_for_status()
@@ -74,64 +90,90 @@ def get_candles():
     data = response.json()
 
     if not data.get("success"):
-        raise RuntimeError(f"Delta API error: {data}")
+        raise RuntimeError(
+            f"Delta Exchange API error: {data}"
+        )
+
+    candles = data.get("result", [])
+
+    if not candles:
+        raise RuntimeError("No candles received from Delta Exchange")
 
     candles = sorted(
-        data["result"],
-        key=lambda x: x["time"]
+        candles,
+        key=lambda candle: int(candle["time"])
     )
 
-    # Only completed candles
-    return [
+    # Keep completed candles only
+    candles = [
         candle for candle in candles
         if int(candle["time"]) < end
     ]
 
+    print(f"Completed candles received: {len(candles)}")
 
-# =====================================
+    return candles
+
+
+# ==========================================
 # EMA CALCULATION
-# =====================================
+# ==========================================
 
-def ema_series(prices, period):
+def calculate_ema(prices, period):
 
     if len(prices) < period:
-        raise ValueError("Not enough candles for EMA")
+        raise ValueError(
+            f"Not enough candles for EMA {period}"
+        )
 
     multiplier = 2 / (period + 1)
 
     ema = sum(prices[:period]) / period
 
-    result = [None] * (period - 1) + [ema]
+    values = [None] * (period - 1)
+
+    values.append(ema)
 
     for price in prices[period:]:
 
-        ema = (price - ema) * multiplier + ema
+        ema = (
+            (price - ema) * multiplier
+            + ema
+        )
 
-        result.append(ema)
+        values.append(ema)
 
-    return result
+    return values
 
 
-# =====================================
+# ==========================================
 # GITHUB STATE MANAGEMENT
-# =====================================
+# ==========================================
+
+def github_headers():
+
+    return {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28"
+    }
+
 
 def get_state():
 
-    url = f"{API}/repos/{REPOSITORY}/contents/{STATE_FILE}"
+    url = (
+        f"{GITHUB_API}/repos/{REPOSITORY}"
+        f"/contents/{STATE_FILE}"
+    )
 
-    headers = {
-        "Authorization": f"Bearer {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github+json"
-    }
-
-    response = requests.get(
+    response = session.get(
         url,
-        headers=headers,
+        headers=github_headers(),
         timeout=20
     )
 
     if response.status_code == 404:
+        print("No previous alert state found.")
         return None, None
 
     response.raise_for_status()
@@ -140,61 +182,91 @@ def get_state():
 
     content = base64.b64decode(
         data["content"]
-    ).decode()
+    ).decode().strip()
 
-    return content.strip(), data["sha"]
+    return content, data["sha"]
 
 
 def save_state(timestamp, sha):
 
-    url = f"{API}/repos/{REPOSITORY}/contents/{STATE_FILE}"
-
-    headers = {
-        "Authorization": f"Bearer {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github+json"
-    }
-
-    content = str(timestamp)
+    url = (
+        f"{GITHUB_API}/repos/{REPOSITORY}"
+        f"/contents/{STATE_FILE}"
+    )
 
     encoded = base64.b64encode(
-        content.encode()
+        str(timestamp).encode()
     ).decode()
 
     payload = {
-        "message": "Update last EMA alert candle",
+        "message": "Update BTC EMA alert state",
         "content": encoded
     }
 
     if sha:
         payload["sha"] = sha
 
-    response = requests.put(
+    response = session.put(
         url,
-        headers=headers,
+        headers=github_headers(),
         json=payload,
-        timeout=20
+        timeout=30
     )
 
     response.raise_for_status()
 
-    print("Alert state saved successfully!")
+    print("Alert state saved successfully.")
 
 
-# =====================================
+# ==========================================
+# CROSSOVER DETECTION
+# ==========================================
+
+def detect_crossover(ema_fast, ema_slow):
+
+    previous = -2
+    current = -1
+
+    bullish = (
+        ema_fast[previous] <= ema_slow[previous]
+        and ema_fast[current] > ema_slow[current]
+    )
+
+    bearish = (
+        ema_fast[previous] >= ema_slow[previous]
+        and ema_fast[current] < ema_slow[current]
+    )
+
+    if bullish:
+        return "BUY"
+
+    if bearish:
+        return "SELL"
+
+    return None
+
+
+# ==========================================
 # MAIN BOT
-# =====================================
+# ==========================================
 
 def main():
 
-    print("BTC EMA Bot Started")
+    print("=" * 40)
+    print("BTC EMA CROSSOVER BOT STARTED")
+    print("=" * 40)
 
-    print("Fetching BTC candles...")
+    print(f"Pair: {SYMBOL}")
+    print(f"Timeframe: {TIMEFRAME}")
+    print(f"Fast EMA: {FAST_EMA}")
+    print(f"Slow EMA: {SLOW_EMA}")
 
+    # Fetch market data
     candles = get_candles()
 
-    if len(candles) < 202:
+    if len(candles) < SLOW_EMA + 2:
         raise RuntimeError(
-            "Not enough historical candles"
+            "Insufficient historical candles for EMA calculation"
         )
 
     closes = [
@@ -202,57 +274,46 @@ def main():
         for candle in candles
     ]
 
-    ema20 = ema_series(closes, 20)
-    ema200 = ema_series(closes, 200)
+    # Calculate EMAs
+    ema_fast = calculate_ema(closes, FAST_EMA)
+    ema_slow = calculate_ema(closes, SLOW_EMA)
 
-    previous = -2
     current = -1
 
-    print(f"BTC Close: {closes[current]}")
-    print(f"EMA 20: {ema20[current]:.2f}")
-    print(f"EMA 200: {ema200[current]:.2f}")
+    print("-" * 40)
+    print(f"BTC Close: {closes[current]:.2f}")
+    print(f"EMA {FAST_EMA}: {ema_fast[current]:.2f}")
+    print(f"EMA {SLOW_EMA}: {ema_slow[current]:.2f}")
+    print("-" * 40)
 
-    # =================================
-    # CROSSOVER DETECTION
-    # =================================
-
-    bullish = (
-        ema20[previous] <= ema200[previous]
-        and ema20[current] > ema200[current]
+    # Detect crossover
+    signal = detect_crossover(
+        ema_fast,
+        ema_slow
     )
 
-    bearish = (
-        ema20[previous] >= ema200[previous]
-        and ema20[current] < ema200[current]
-    )
-
-    if not bullish and not bearish:
+    if signal is None:
 
         print("No new EMA crossover.")
+        print("Bot execution completed.")
 
         return
 
-    # =================================
-    # DUPLICATE ALERT PROTECTION
-    # =================================
+    print(f"EMA CROSSOVER DETECTED: {signal}")
 
+    # Get completed candle timestamp
     candle_time = int(candles[-1]["time"])
 
+    # Check previous alert
     previous_state, sha = get_state()
 
     if previous_state == str(candle_time):
 
-        print("This candle has already been alerted.")
-
+        print("Duplicate alert prevented.")
         return
 
-    # =================================
-    # PREPARE ALERT
-    # =================================
-
-    direction = "BUY" if bullish else "SELL"
-
-    emoji = "🟢" if bullish else "🔴"
+    # Prepare Telegram message
+    emoji = "🟢" if signal == "BUY" else "🔴"
 
     candle_datetime = datetime.fromtimestamp(
         candle_time,
@@ -262,36 +323,40 @@ def main():
     message = (
         f"{emoji} BTC EMA CROSSOVER ALERT\n\n"
         f"Pair: {SYMBOL}\n"
-        f"Signal: {direction}\n"
-        f"Timeframe: 15 Minutes\n\n"
-        f"EMA 20: {ema20[current]:.2f}\n"
-        f"EMA 200: {ema200[current]:.2f}\n"
-        f"Close: {closes[current]:.2f}\n\n"
-        f"Candle: {candle_datetime} UTC\n\n"
+        f"Signal: {signal}\n"
+        f"Timeframe: {TIMEFRAME}\n\n"
+        f"EMA {FAST_EMA}: {ema_fast[current]:.2f}\n"
+        f"EMA {SLOW_EMA}: {ema_slow[current]:.2f}\n"
+        f"BTC Close: {closes[current]:.2f}\n\n"
+        f"Candle Time: {candle_datetime} UTC\n\n"
         "Manual trading only. Confirm before acting."
     )
 
-    # =================================
-    # SEND TELEGRAM FIRST
-    # =================================
-
-    print("Crossover detected!")
-
+    # Send notification first
     send_alert(message)
 
-    # Save only after successful Telegram delivery
+    # Save state only after successful delivery
     save_state(candle_time, sha)
 
-    print("BOT EXECUTION COMPLETED")
+    print("=" * 40)
+    print("BTC EMA BOT EXECUTION SUCCESSFUL")
+    print("=" * 40)
 
 
-# =====================================
-# RUN BOT
-# =====================================
+# ==========================================
+# EXECUTION
+# ==========================================
 
 if __name__ == "__main__":
+
     try:
         main()
+
     except Exception as error:
+
         print(f"BOT ERROR: {error}")
+
         raise
+
+    finally:
+        session.close()
